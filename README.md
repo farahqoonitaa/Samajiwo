@@ -1,0 +1,2 @@
+# Samajiwo
+game relationship checker
