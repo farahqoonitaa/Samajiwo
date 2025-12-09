@@ -1,0 +1,491 @@
+"""
+divorce_pipeline.py
+Comprehensive scraper + analysis pipeline for "reasons for divorce" (Indonesia-focused by default).
+Designed with production-grade patterns: modular, retries, robots.txt respect, concurrency, TF-IDF clustering,
+fuzzy dedupe, and plotting using matplotlib.
+
+Outputs:
+- divorce_reasons_full.csv
+- cluster_frequency.png
+- cluster_topwords.png
+"""
+
+import os
+import time
+import re
+import json
+import logging
+from urllib.parse import urlparse, urljoin
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import Counter, defaultdict
+
+import requests
+import feedparser
+import pandas as pd
+from bs4 import BeautifulSoup
+from rapidfuzz import fuzz
+from tqdm import tqdm
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.cluster import AgglomerativeClustering
+import matplotlib.pyplot as plt
+
+# Optional robots parser lib; fallback to urllib if not available
+try:
+    from robotexclusionrulesparser import RobotExclusionRulesParser
+    ROBOTS_PARSER = True
+except Exception:
+    import urllib.robotparser as urllib_robotparser
+    ROBOTS_PARSER = False
+
+# -------------------------
+# CONFIG (tweak here)
+# -------------------------
+OUTPUT_CSV = "divorce_reasons_full.csv"
+CLUSTERED_CSV = "divorce_reasons_clustered.csv"
+
+# Query sources (Google News RSS). These are legal RSS endpoints of Google News search
+SEARCH_QUERIES = [
+    "alasan perceraian",
+    "penyebab perceraian",
+    "penyebab perceraian di indonesia",
+    "faktor perceraian rumah tangga",
+    "kasus perceraian karena",
+    "mengapa pasangan bercerai",
+    "penyebab cerai suami istri",
+]
+
+# Extra seed domains to expand coverage (high-authority Indonesian sites)
+SEED_DOMAINS = [
+    "https://www.kompas.com",
+    "https://www.cnnindonesia.com",
+    "https://www.tribunnews.com",
+    "https://www.liputan6.com",
+    "https://www.tempo.co",
+    "https://www.alodokter.com",
+    "https://www.halodoc.com",
+    "https://www.kompasiana.com",
+]
+
+# Optional: SerpAPI integration (if you want deeper Google organic results)
+SERPAPI_KEY = None  # <-- paste key if you want; set to None to skip SerpAPI
+SERPAPI_PAGES = 3
+
+# Concurrency and politeness
+MAX_WORKERS = 8
+REQUEST_TIMEOUT = 18
+REQUEST_DELAY = 0.8  # min sleep between requests to same domain (we also throttle per-domain)
+MAX_RETRIES = 2
+
+# Keyword heuristic for Indonesian content
+KEYWORDS = [
+    "cerai","perceraian","seling","perselingkuhan",
+    "ekonomi","keuangan","nafkah","uang",
+    "kdrt","kekerasan","emosional","toxic",
+    "komunikasi","bertengkar",
+    "seks","hubungan intim",
+    "judi","alkohol","narkoba",
+    "ego","cemburu",
+    "tidak harmonis","perbedaan prinsip","nilai",
+    "suami","istri","pernikahan"
+]
+
+# TF-IDF clustering params
+TFIDF_MAX_FEATURES = 1200
+N_CLUSTERS = 12  # initial target; later we may compute optimal, but fixed for speed
+
+# Logging config
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s - %(message)s")
+logger = logging.getLogger("divorce_pipeline")
+
+
+# -------------------------
+# UTILITIES
+# -------------------------
+def clean_text(text):
+    if not text:
+        return ""
+    text = re.sub(r'\s+', ' ', text)
+    return text.strip()
+
+def sentence_splitter(text):
+    # simple rule-based sentence split
+    return re.split(r'(?<=[.!?])\s+', text)
+
+def looks_like_reason(text):
+    t = text.lower()
+    if len(t) < 12 or len(t) > 350:
+        return False
+    return any(k in t for k in KEYWORDS)
+
+# polite fetch with retries; returns (url, html or None)
+def fetch_url(session, url, timeout=REQUEST_TIMEOUT):
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; divorce-scraper/1.0)"}
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            r = session.get(url, headers=headers, timeout=timeout)
+            if r.status_code == 200 and 'text' in r.headers.get('Content-Type',''):
+                return url, r.text
+            else:
+                return url, None
+        except requests.RequestException as e:
+            if attempt < MAX_RETRIES:
+                time.sleep(1 + attempt)
+            else:
+                logger.debug(f"Failed {url}: {e}")
+                return url, None
+
+# robots check (best-effort). If parser lib isn't available, use urllib
+robots_cache = {}
+def can_fetch(url, user_agent="*"):
+    parsed = urlparse(url)
+    base = f"{parsed.scheme}://{parsed.netloc}"
+    if base in robots_cache:
+        rp = robots_cache[base]
+    else:
+        robots_url = base + "/robots.txt"
+        try:
+            r = requests.get(robots_url, timeout=8)
+            if r.status_code == 200:
+                content = r.text
+                if ROBOTS_PARSER:
+                    rp = RobotExclusionRulesParser()
+                    rp.parse(content)
+                else:
+                    rp = urllib_robotparser.RobotFileParser()
+                    rp.parse(content.splitlines())
+            else:
+                rp = None
+        except Exception:
+            rp = None
+        robots_cache[base] = rp
+
+    rp = robots_cache.get(base)
+    if rp is None:
+        return True  # be permissive when robots cannot be fetched
+    if ROBOTS_PARSER:
+        try:
+            return rp.is_allowed(user_agent, url)
+        except Exception:
+            return True
+    else:
+        try:
+            return rp.can_fetch(user_agent, url)
+        except Exception:
+            return True
+
+# -------------------------
+# URL COLLECTION
+# -------------------------
+def collect_urls_from_google_news(queries):
+    urls = set()
+    for q in queries:
+        q_enc = q.replace(' ', '+')
+        rss = f"https://news.google.com/rss/search?q={q_enc}&hl=id&gl=id&ceid=ID:id"
+        try:
+            feed = feedparser.parse(rss)
+            for entry in feed.entries:
+                # some entries are relative or redirect; take link as-is
+                link = entry.get('link')
+                if link:
+                    urls.add(link)
+        except Exception as e:
+            logger.warning(f"Failed to parse RSS {rss}: {e}")
+    return urls
+
+def collect_urls_from_seeds(seed_domains, max_pages=80):
+    # Simple strategy: take seed homepages and gather some internal links
+    found = set()
+    session = requests.Session()
+    for s in seed_domains:
+        base = s.rstrip('/')
+        try:
+            _, html = fetch_url(session, base)
+            if not html:
+                continue
+            soup = BeautifulSoup(html, "html.parser")
+            for a in soup.find_all('a', href=True):
+                href = a['href'].strip()
+                if href.startswith('/'):
+                    href = urljoin(base, href)
+                if href.startswith(base) and 'http' in href:
+                    found.add(href.split('#')[0])
+        except Exception:
+            continue
+    # limit
+    return set(list(found)[:max_pages])
+
+def collect_urls_serpapi(queries, api_key, pages=2):
+    urls = set()
+    if not api_key:
+        return urls
+    for q in queries:
+        for p in range(pages):
+            params = {
+                "engine": "google",
+                "q": q,
+                "location": "Indonesia",
+                "hl": "id",
+                "gl": "id",
+                "google_domain": "google.co.id",
+                "start": p * 10,
+                "api_key": api_key
+            }
+            try:
+                r = requests.get("https://serpapi.com/search.json", params=params, timeout=12)
+                data = r.json()
+                for res in data.get('organic_results', []):
+                    link = res.get('link')
+                    if link:
+                        urls.add(link)
+            except Exception as e:
+                logger.debug("SerpAPI error: " + str(e))
+    return urls
+
+# -------------------------
+# EXTRACTION
+# -------------------------
+def extract_text_candidates(html, url):
+    """
+    Heuristic extraction: list items, headings, and sentences with keywords.
+    Returns list of (text, method, snippet)
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    title = soup.title.string.strip() if soup.title else ""
+    results = []
+
+    # 1) list items
+    for li in soup.find_all('li'):
+        txt = clean_text(li.get_text(" "))
+        if looks_like_reason(txt):
+            results.append((txt, "li", title, url))
+
+    # 2) headings + sibling lists/paras
+    for h in soup.find_all(['h1','h2','h3','h4']):
+        htxt = clean_text(h.get_text(" "))
+        # if heading contains reason-like words, capture siblings
+        if any(k in htxt.lower() for k in KEYWORDS) or len(htxt.split())<=6:
+            # check following siblings
+            sib = h.find_next_sibling()
+            cnt = 0
+            while sib and cnt < 6:
+                if sib.name in ('ul','ol'):
+                    for li in sib.find_all('li'):
+                        txt = clean_text(li.get_text(" "))
+                        if looks_like_reason(txt):
+                            results.append((txt, "heading_list", title, url))
+                if sib.name == 'p':
+                    for s in sentence_splitter(sib.get_text(" ")):
+                        s = clean_text(s)
+                        if looks_like_reason(s):
+                            results.append((s, "heading_paragraph", title, url))
+                sib = sib.find_next_sibling()
+                cnt += 1
+
+    # 3) paragraphs sentences
+    for p in soup.find_all('p'):
+        paragraphs = p.get_text(" ")
+        for s in sentence_splitter(paragraphs):
+            s = clean_text(s)
+            if looks_like_reason(s):
+                results.append((s, "paragraph", title, url))
+
+    # 4) short headings themselves
+    for h in soup.find_all(['h2','h3']):
+        htxt = clean_text(h.get_text(" "))
+        if looks_like_reason(htxt) and len(htxt.split()) < 10:
+            results.append((htxt, "heading", title, url))
+
+    # dedupe fuzzy within page
+    normalized = []
+    seen = []
+    for txt, method, title, src in results:
+        tiny = txt[:600]
+        if any(fuzz.token_sort_ratio(tiny, s) > 92 for s in seen):
+            continue
+        seen.append(tiny)
+        normalized.append({
+            "source_url": src,
+            "article_title": title,
+            "extracted_text": tiny,
+            "method": method
+        })
+    return normalized
+
+# -------------------------
+# MAIN PIPELINE
+# -------------------------
+def run_pipeline():
+    logger.info("Collecting URLs from Google News RSS...")
+    urls = collect_urls_from_google_news(SEARCH_QUERIES)
+    logger.info(f"Google News RSS -> {len(urls)} URLs")
+
+    logger.info("Collecting more from seed domains...")
+    seed_urls = collect_urls_from_seeds(SEED_DOMAINS, max_pages=200)
+    logger.info(f"Seed expansion -> {len(seed_urls)} URLs")
+
+    serp_urls = set()
+    if SERPAPI_KEY:
+        logger.info("Collecting from SerpAPI...")
+        serp_urls = collect_urls_serpapi(SEARCH_QUERIES, SERPAPI_KEY, pages=SERPAPI_PAGES)
+        logger.info(f"SerpAPI -> {len(serp_urls)} URLs")
+
+    all_urls = set(urls) | set(seed_urls) | set(serp_urls)
+    logger.info(f"Total candidate URLs before filtering: {len(all_urls)}")
+
+    # Filter URLs (keep http/https and remove obvious non-html endpoints)
+    candidate_urls = [u for u in all_urls if u.startswith('http')]
+    logger.info(f"Candidate URLs (http/https): {len(candidate_urls)}")
+
+    # Respect robots and throttle per domain
+    session = requests.Session()
+    domain_last_time = {}
+
+    extracted_items = []
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        futures = {}
+        for url in candidate_urls:
+            parsed = urlparse(url)
+            domain = parsed.netloc
+            # robots check
+            if not can_fetch(url, user_agent="*"):
+                logger.debug(f"Robots disallow: {url}")
+                continue
+            # throttle per-domain
+            last = domain_last_time.get(domain, 0)
+            now = time.time()
+            wait = max(0, REQUEST_DELAY - (now - last))
+            if wait > 0:
+                time.sleep(wait)
+            domain_last_time[domain] = time.time()
+            futures[executor.submit(fetch_url, session, url)] = url
+
+        for fut in tqdm(as_completed(futures), total=len(futures), desc="Fetching pages"):
+            url = futures[fut]
+            try:
+                _, html = fut.result()
+                if not html:
+                    continue
+                items = extract_text_candidates(html, url)
+                extracted_items.extend(items)
+            except Exception as e:
+                logger.debug(f"Error fetching {url}: {e}")
+
+    logger.info(f"Total extracted reason-like snippets: {len(extracted_items)}")
+
+    # Build dataframe
+    df = pd.DataFrame(extracted_items)
+    if df.empty:
+        logger.error("No extracted items found. Pipeline ends.")
+        return
+
+    # Fuzzy dedupe across corpus
+    logger.info("Deduplicating (fuzzy)...")
+    unique = []
+    for row in df.to_dict(orient='records'):
+        if not any(fuzz.token_sort_ratio(row['extracted_text'], u['extracted_text']) > 90 for u in unique):
+            unique.append(row)
+    df_unique = pd.DataFrame(unique)
+    logger.info(f"Deduplicated -> {len(df_unique)} unique snippets")
+
+    # Save raw CSV
+    raw_csv = "divorce_reasons_raw.csv"
+    df_unique.to_csv(raw_csv, index=False)
+    logger.info(f"Saved raw CSV -> {raw_csv}")
+
+    # -------------------------
+    # CLUSTER using TF-IDF + Agglomerative
+    # -------------------------
+    logger.info("Clustering with TF-IDF + Agglomerative...")
+
+    texts = df_unique['extracted_text'].tolist()
+    vect = TfidfVectorizer(max_features=TFIDF_MAX_FEATURES, stop_words='english')  # english stopwords help for mixed content
+    X = vect.fit_transform(texts)
+
+    # Agglomerative clustering on cosine distances approximated via linkage on TF-IDF vectors by using affinity 'euclidean' on normalized data
+    # Simpler and fast approach: cluster into N_CLUSTERS
+    if len(texts) < N_CLUSTERS:
+        n_clusters = max(2, len(texts) // 2)
+    else:
+        n_clusters = N_CLUSTERS
+
+    clustering = AgglomerativeClustering(n_clusters=n_clusters)
+    labels = clustering.fit_predict(X.toarray())  # small-medium datasets: okay
+
+    df_unique['cluster_id'] = labels
+
+    # Build cluster labels (representative phrases) using centroid-ish selection: highest avg TF-IDF score word set
+    feature_names = vect.get_feature_names_out()
+    cluster_top_text = {}
+    for cid in sorted(set(labels)):
+        idxs = [i for i, l in enumerate(labels) if l == cid]
+        cluster_texts = [texts[i] for i in idxs]
+        # choose shortest most representative snippet
+        rep = min(cluster_texts, key=lambda s: (len(s), -len(s.split())))
+        cluster_top_text[cid] = rep
+    df_unique['cluster_label'] = df_unique['cluster_id'].map(cluster_top_text)
+
+    # Save clustered CSV
+    df_unique.to_csv(CLUSTERED_CSV, index=False)
+    logger.info(f"Saved clustered CSV -> {CLUSTERED_CSV}")
+
+    # -------------------------
+    # ANALYSIS & PLOTTING
+    # -------------------------
+    logger.info("Building analysis and plots...")
+
+    # Frequency per cluster
+    freq = df_unique['cluster_id'].value_counts().sort_index()
+    plt.figure(figsize=(10,6))
+    plt.bar([str(i) for i in freq.index], freq.values)
+    plt.title("Cluster Frequency (each cluster id)")
+    plt.xlabel("Cluster ID")
+    plt.ylabel("Count of extracted reasons")
+    plt.tight_layout()
+    plt.savefig("cluster_frequency.png")
+    plt.close()
+    logger.info("Saved cluster_frequency.png")
+
+    # Top words per cluster (by TF-IDF sum)
+    tfidf_array = X.toarray()
+    cluster_word_scores = {}
+    for cid in sorted(set(labels)):
+        idxs = [i for i, l in enumerate(labels) if l == cid]
+        if not idxs:
+            continue
+        sub = tfidf_array[idxs]
+        word_scores = sub.sum(axis=0)
+        top_indices = word_scores.argsort()[-12:][::-1]
+        top_words = [feature_names[i] for i in top_indices if word_scores[i] > 0]
+        cluster_word_scores[cid] = top_words
+
+    # Plot top words per cluster (simplified)
+    plt.figure(figsize=(12, 8))
+    # build simple text display
+    y = []
+    labels_plot = []
+    for cid, words in cluster_word_scores.items():
+        labels_plot.append(f"{cid}: " + ", ".join(words[:6]))
+        y.append(len(words))
+    plt.barh(range(len(labels_plot)), [1]*len(labels_plot))
+    plt.yticks(range(len(labels_plot)), labels_plot)
+    plt.title("Cluster -> top TF-IDF words (representative)")
+    plt.tight_layout()
+    plt.savefig("cluster_topwords.png")
+    plt.close()
+    logger.info("Saved cluster_topwords.png")
+
+    logger.info("Pipeline finished successfully.")
+    return {
+        "raw_csv": raw_csv,
+        "clustered_csv": CLUSTERED_CSV,
+        "cluster_frequency_plot": "cluster_frequency.png",
+        "cluster_topwords_plot": "cluster_topwords.png"
+    }
+
+# -------------------------
+# ENTRY POINT
+# -------------------------
+if __name__ == "__main__":
+    results = run_pipeline()
+    print("Results:", results)
